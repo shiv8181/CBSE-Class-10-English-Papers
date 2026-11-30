@@ -1,0 +1,38 @@
+name: Convert question papers to Markdown
+
+on:
+  push:
+    paths:
+      - "*.pdf"
+      - "scripts/convert_pdfs.py"
+      - ".github/workflows/convert-pdfs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install OCR dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+          python -m pip install --upgrade pip
+          pip install pymupdf pillow pytesseract
+      - name: Extract PDFs and classify papers
+        run: python scripts/convert_pdfs.py
+      - name: Commit Markdown files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add converted/
+          if git diff --cached --quiet; then
+            echo "No Markdown changes to commit."
+          else
+            git commit -m "Convert CBSE English PDFs to searchable Markdown"
+            git push
+          fi
