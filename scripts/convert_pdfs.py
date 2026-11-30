@@ -1,125 +1,168 @@
 #!/usr/bin/env python3
-"""Extract CBSE Class 10 English PDFs into searchable Markdown files."""
+"""Audit every source PDF and extract it to Markdown without guessing from question text."""
 from pathlib import Path
-import hashlib, re, sys, io
+import csv, hashlib, re, io, sys
 import fitz
 from PIL import Image
 import pytesseract
 
 ROOT = Path(".")
 OUT = ROOT / "converted"
-OUT.mkdir(exist_ok=True)
 
-def norm(s):
-    s = s.replace("\x00", "")
+def clean(s):
+    s = (s or "").replace("\x00", "")
     s = re.sub(r"[ \t]+", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
 
-def academic_session(text, filename):
-    head = "\n".join(text.splitlines()[:100])
-    m = re.search(r"(?:academic\s+session|session)\s*[:\-]?\s*(20\d{2})\s*[-–/]\s*(\d{2,4})", head, re.I)
-    if m:
-        a, b = int(m.group(1)), m.group(2)
-        end = int(b) if len(b) == 4 else (a // 100) * 100 + int(b)
-        if end == a + 1:
-            return f"{a}-{str(end)[-2:]}", "Explicit academic session printed in paper"
-    m = re.search(r"(?:board\s+)?(?:examination|exam|annual\s+examination)\s*(?:held\s+in\s*)?(20\d{2})", head, re.I)
-    if not m:
-        m = re.search(r"\b(20(?:0[9]|1\d|2[0-9]))\b", filename)
-    if m:
+def extract_page(page):
+    text = clean(page.get_text("text"))
+    if len(text) < 60:
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+        ocr = clean(pytesseract.image_to_string(img, lang="eng"))
+        if len(ocr) > len(text):
+            text = ocr
+    return text
+
+def classify_year(cover, filename):
+    patterns = [
+        r"(?:academic\s+session|session)\s*[:\-]?\s*(20\d{2})\s*[-–/]\s*(\d{2,4})",
+        r"(?:board\s+)?(?:annual\s+)?(?:examination|exam)\s*(?:held\s+in\s*)?[:\-]?\s*(20\d{2})",
+        r"(?:march|february|july|october|november|december)\s+(20\d{2})",
+        r"\b(20(?:1[0-9]|2[0-9]))\s+(?:CLASS\s+X|CLASS-X|SECONDARY\s+SCHOOL|ALL INDIA SECONDARY)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, cover, re.I)
+        if not m:
+            continue
+        if len(m.groups()) == 2:
+            a, b = int(m.group(1)), m.group(2)
+            end = int(b) if len(b) == 4 else (a // 100) * 100 + int(b)
+            if end == a + 1:
+                return f"{a}-{str(end)[-2:]}", "Explicit academic session on cover", "High"
+            return "Unclassified", f"Unclear session text: {m.group(0)}", "Review"
         y = int(m.group(1))
-        start = y - 1
-        return f"{start}-{str(y)[-2:]}", f"Exam year {y}; academic session inferred"
-    return "Unclassified", "No reliable examination year found"
+        return f"{y-1}-{str(y)[-2:]}", f"Exam year {y} printed on cover; session mapped to {y-1}-{str(y)[-2:]}", "Medium"
+    if re.search(r"\b(20(?:1[0-9]|2[0-9]))\b", filename):
+        return "Unclassified", "Filename year is a lead only; verify against cover", "Review"
+    return "Unclassified", "No reliable year on first three pages", "Review"
 
-def paper_code(filename, text):
-    m = re.search(r"(?<!\d)(\d)[-_](\d)[-_](\d)(?!\d)", filename)
-    if m:
-        return "/".join(m.groups()), "Filename pattern; verify against printed paper code"
-    m = re.search(r"\b(?:paper\s*code|code\s*no\.?)\s*[:\-]?\s*([A-Z0-9/-]{3,})", "\n".join(text.splitlines()[:80]), re.I)
-    if m:
-        return m.group(1).strip(" ."), "Printed paper-code label"
-    return "Not identified", "No reliable paper code detected"
+def get_code(cover):
+    patterns = [
+        r"\b(?:paper\s*code|question\s*paper\s*code|q\.?\s*p\.?\s*code|code\s*no\.?)\s*[:\-]?\s*([A-Z0-9][A-Z0-9 /-]{1,20})",
+        r"(?m)^\s*(\d\s*/\s*\d\s*/\s*\d)\s*$",
+    ]
+    for pat in patterns:
+        m = re.search(pat, cover, re.I | re.M)
+        if m:
+            return re.sub(r"\s+", "", m.group(1)).strip("-/"), "Printed on first three pages"
+    return "Not identified", "No printed code detected in first three pages"
 
-def extract_pdf(pdf):
-    doc = fitz.open(pdf)
-    pages = []
-    for i, page in enumerate(doc, 1):
-        text = norm(page.get_text("text"))
-        if len(text) < 45:
-            pix = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
-            img = Image.open(io.BytesIO(pix.tobytes("png")))
-            ocr = norm(pytesseract.image_to_string(img, lang="eng"))
-            if len(ocr) > len(text):
-                text = ocr
-        pages.append(f"## Page {i}\n\n{text or '[No readable text extracted from this page.]'}")
-    doc.close()
-    return "\n\n---\n\n".join(pages)
+def get_set(cover):
+    m = re.search(r"\bset\s*(?:no\.?|number)?\s*[:#-]?\s*([A-Z0-9-]+)", cover, re.I)
+    if m:
+        return m.group(1).strip(), "Explicit set label on first three pages"
+    return "Not identified", "No explicit set label found"
+
+def doc_type(cover, filename):
+    s = (cover + " " + filename).lower()
+    if re.search(r"marking\s+scheme|marking\s+guidelines|\bms\d*\b|_ms", s):
+        return "Marking Scheme"
+    if "sample question paper" in s or "sample paper" in s:
+        return "Sample Paper"
+    if "compartment" in s or "supplementary" in s:
+        return "Compartment/Supplementary Question Paper"
+    return "Question Paper"
+
+def safe_name(stem):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-")[:110] or "paper"
 
 def main():
-    pdfs = sorted(ROOT.glob("*.pdf"))
-    if not pdfs:
-        print("No PDFs found in repository root.")
-        return 0
-    index = ["# Converted CBSE Class 10 English Papers", "",
-             "Automatically extracted from repository PDFs. Verify classification notes where marked uncertain.", "",
-             "| Source PDF | Session | Document type | Paper code | Set | Markdown file | Classification note |",
+    OUT.mkdir(exist_ok=True)
+    pdfs = sorted(p for p in ROOT.rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"
+                  and not any(part in {"converted", ".git"} for part in p.parts))
+    audit_rows, index_rows = [], []
+    for n, pdf in enumerate(pdfs, 1):
+        print(f"[{n}/{len(pdfs)}] {pdf}", flush=True)
+        try:
+            doc = fitz.open(pdf)
+            pages = [extract_page(p) for p in doc]
+            doc.close()
+            cover = "\n\n".join(pages[:3])
+            session, year_evidence, confidence = classify_year(cover, pdf.name)
+            code, code_evidence = get_code(cover)
+            set_no, set_evidence = get_set(cover)
+            kind = doc_type(cover, pdf.name)
+            digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+            source = pdf.as_posix()
+            folder = OUT / session / ("Marking-Schemes" if kind == "Marking Scheme" else
+                    "Sample-Papers" if kind == "Sample Paper" else "Question-Papers")
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / (safe_name(pdf.stem) + ".md")
+            if target.exists():
+                target = folder / (safe_name(pdf.stem) + "-" + digest[:8] + ".md")
+            body = "\n\n---\n\n".join(f"## Page {i}\n\n{txt or '[No readable text extracted.]'}"
+                                       for i, txt in enumerate(pages, 1))
+            md = f"""---
+title: "{pdf.stem.replace('"', "'")}"
+subject: CBSE Class 10 English Language and Literature
+academic_session: "{session}"
+document_type: "{kind}"
+paper_code: "{code}"
+set_number: "{set_no}"
+source_pdf: "{source}"
+source_sha256: "{digest}"
+classification_confidence: "{confidence}"
+---
+
+# {pdf.stem}
+
+- **Academic session:** {session}
+- **Document type:** {kind}
+- **Printed paper code:** {code} — {code_evidence}
+- **Set number:** {set_no} — {set_evidence}
+- **Year evidence:** {year_evidence}
+- **Original PDF:** {source}
+
+> Text extraction may contain OCR errors. Verify against the original PDF where needed.
+
+---
+
+{body}
+"""
+            target.write_text(md, encoding="utf-8")
+            audit_rows.append([source, len(pages), session, confidence, year_evidence, kind,
+                               code, code_evidence, set_no, set_evidence, digest, target.as_posix(), "Converted"])
+            index_rows.append((source, session, kind, code, set_no, target.as_posix()))
+        except Exception as exc:
+            audit_rows.append([pdf.as_posix(), 0, "Unclassified", "Error", str(exc), "Unknown",
+                               "Not identified", "", "Not identified", "", "", "", "ERROR"])
+    with (OUT / "audit.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["source_pdf","pages","academic_session","confidence","year_evidence","document_type",
+                    "printed_paper_code","code_evidence","printed_set","set_evidence","source_sha256",
+                    "markdown_file","status"])
+        w.writerows(audit_rows)
+    lines = ["# PDF Audit and Conversion Index", "",
+             f"**PDFs discovered:** {len(pdfs)}  ",
+             f"**Converted:** {sum(r[-1] == 'Converted' for r in audit_rows)}  ",
+             f"**Errors:** {sum(r[-1] == 'ERROR' for r in audit_rows)}", "",
+             "Year is assigned only when supported by the first three pages. Uncertain papers remain in Unclassified for review.", "",
+             "| Source PDF | Session | Type | Printed code | Printed set | Markdown |",
              "|---|---|---|---|---|---|"]
-    seen = {}
-    converted = 0
-    for pdf in pdfs:
-        print(f"Processing: {pdf.name}", flush=True)
-        body = extract_pdf(pdf)
-        first = "\n".join(body.splitlines()[:120])
-        session, year_note = academic_session(first, pdf.name)
-        code, code_note = paper_code(pdf.name, first)
-        code_parts = code.split("/")
-        set_no = code_parts[-1] if len(code_parts) == 3 else "Not identified"
-        set_note = "Inferred from final component of filename-derived code; verify" if len(code_parts) == 3 else "No reliable set number detected"
-        doc_type = "Marking Scheme" if re.search(r"\bMS\b|_MS\d+|marking\s+scheme|marking\s+guideline", pdf.name + " " + first, re.I) else "Question Paper"
-        folder = OUT / session / ("Marking-Schemes" if doc_type == "Marking Scheme" else "Question-Papers")
-        folder.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        if digest in seen:
-            md_rel = seen[digest]
-            index.append(f"| {pdf.name} | {session} | {doc_type} | {code} | {set_no} | Same as {md_rel} | Duplicate text; not duplicated |")
-            continue
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", pdf.stem).strip("-")[:100]
-        target = folder / f"{safe}.md"
-        if target.exists():
-            target = folder / f"{safe}-{digest[:8]}.md"
-        md = (
-            f"---\n"
-            f"title: {pdf.stem}\n"
-            f"subject: CBSE Class 10 English Language and Literature\n"
-            f"academic_session: {session}\n"
-            f"document_type: {doc_type}\n"
-            f"paper_code: \"{code}\"\n"
-            f"set_number: \"{set_no}\"\n"
-            f"source_pdf: \"{pdf.name}\"\n"
-            f"year_classification: \"{year_note}\"\n"
-            f"paper_code_classification: \"{code_note}\"\n"
-            f"---\n\n"
-            f"# {pdf.stem}\n\n"
-            f"- **Subject:** CBSE Class 10 English Language and Literature\n"
-            f"- **Academic session:** {session}\n"
-            f"- **Document type:** {doc_type}\n"
-            f"- **Paper code:** {code}\n"
-            f"- **Set number:** {set_no} ({set_note})\n"
-            f"- **Original PDF:** {pdf.name}\n"
-            f"- **Year evidence:** {year_note}\n"
-            f"- **Paper-code evidence:** {code_note}\n\n"
-            f"> Extracted text may contain OCR errors. Compare uncertain passages with the original PDF.\n\n"
-            f"---\n\n{body}\n"
-        )
-        target.write_text(md, encoding="utf-8")
-        rel = target.as_posix()
-        seen[digest] = rel
-        converted += 1
-        index.append(f"| {pdf.name} | {session} | {doc_type} | {code} | {set_no} | [{target.name}]({rel}) | {year_note}; {code_note}; {set_note} |")
-    (OUT / "INDEX.md").write_text("\n".join(index) + "\n", encoding="utf-8")
-    print(f"Done. PDFs found: {len(pdfs)}; unique Markdown files created: {converted}.")
+    for r in index_rows:
+        lines.append(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | [{Path(r[5]).name}]({r[5]}) |")
+    (OUT / "INDEX.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (OUT / "AUDIT.md").write_text(
+        "# Audit instructions\n\nThe audit.csv file is the complete inventory of source PDFs. "
+        "It records evidence from the first three pages, detected printed paper code and set, year confidence, "
+        "and Markdown output. Unclassified means the cover did not provide sufficient evidence; no year is "
+        "guessed from dates inside questions.\n\n"
+        f"PDFs discovered: **{len(pdfs)}**. Conversion errors: **{sum(r[-1] == 'ERROR' for r in audit_rows)}**.\n",
+        encoding="utf-8")
+    print(f"Finished: {len(pdfs)} PDFs audited; {sum(r[-1] == 'Converted' for r in audit_rows)} converted; "
+          f"{sum(r[-1] == 'ERROR' for r in audit_rows)} errors.", flush=True)
     return 0
 
 if __name__ == "__main__":
