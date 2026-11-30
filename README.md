@@ -6,7 +6,7 @@ A year-wise index of CBSE Class 10 English – Language and Literature question 
 
 **[Open the complete Shaalaa question-paper catalogue](https://www.shaalaa.com/search-question-papers/cbse-class-10-secondary-school-examination-english-medium_660?subjects=english-language-and-literature-class_3146)**
 
-The catalogue currently lists **156 entries** across academic years **2009–10 to 2025–26** (with no 2020–21 entry shown). It includes board sets, Delhi/Outside Delhi/All India sets, and sample papers where available.
+The catalogue currently lists **155 entries** across academic years **2009–10 to 2025–26** (with no 2020–21 entry shown). It includes board sets, Delhi/Outside Delhi/All India sets, and sample papers where available.
 
 | Academic year | Entries listed |
 |---|---:|
